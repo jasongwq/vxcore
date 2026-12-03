@@ -1,0 +1,252 @@
+add_library(nlohmann_json INTERFACE)
+target_include_directories(nlohmann_json INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# SQLite3 library
+add_subdirectory(sqlite)
+
+# cmark library (VNote fork) — git submodule
+# Guard: when built inside VNote, vtextedit may already provide this target
+if(NOT TARGET cmark)
+  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  add_subdirectory(cmark EXCLUDE_FROM_ALL)
+  # Suppress warnings for third-party code
+  if(MSVC)
+    target_compile_options(cmark PRIVATE /W0)
+  else()
+    target_compile_options(cmark PRIVATE -w)
+  endif()
+endif()
+
+# libgit2 — git submodule, statically linked, HTTPS only (no SSH).
+# Cache overrides MUST be set BEFORE add_subdirectory so libgit2's CMake sees them.
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(USE_SSH OFF CACHE BOOL "" FORCE)
+# Use the system zlib on Apple. The bundled deps/zlib/zutil.h defines
+# `fdopen(fd,mode) NULL` when fdopen is not already a macro, which collides
+# with the Xcode 16.4 SDK's function-like-macro declaration of fdopen in
+# <_stdio.h> and breaks the build. macOS always ships /usr/lib/libz.dylib,
+# so falling back to the system zlib is the same path every other macOS
+# project (Homebrew libgit2, Git for macOS, ripgrep, ...) takes.
+# Linux consumers must share the system zlib: libgit2's bundled NO_GZIP copy
+# otherwise exports inflate/deflate into the executable and breaks Qt WebEngine.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(ZLIB_USE_STATIC_LIBS OFF CACHE BOOL "Use shared system zlib on Linux" FORCE)
+  find_package(ZLIB REQUIRED)
+  set(USE_BUNDLED_ZLIB OFF CACHE BOOL "" FORCE)
+elseif(APPLE)
+  set(USE_BUNDLED_ZLIB OFF CACHE BOOL "" FORCE)
+else()
+  set(USE_BUNDLED_ZLIB ON CACHE BOOL "" FORCE)
+endif()
+set(REGEX_BACKEND "builtin" CACHE STRING "" FORCE)
+if(WIN32)
+  set(USE_HTTPS "WinHTTP" CACHE STRING "" FORCE)
+elseif(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  set(USE_HTTPS "SecureTransport" CACHE STRING "" FORCE)
+else()
+  set(USE_HTTPS "OpenSSL" CACHE STRING "" FORCE)
+endif()
+# Force libgit2 to use the SAME CRT as the consuming app (/MD or /MDd) to avoid
+# D9025 warnings AND ABI mismatch between libgit2 (release CRT) and the rest of
+# the app (debug CRT in Debug builds — caused std::string layout disagreement
+# and _RTC_StackFailure crashes on first log call). Generator expression:
+# MultiThreadedDLL in Release, MultiThreadedDebugDLL in Debug.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" CACHE STRING "" FORCE)
+# libgit2 also selects CRT flags explicitly through its own option.
+set(STATIC_CRT OFF CACHE BOOL "Link the static CRT libraries" FORCE)
+# Suppress all warnings from libgit2 internal targets (C5287 etc.) by
+# injecting /w (MSVC) or -w (GCC/Clang) into the C/CXX flags for this scope.
+set(_saved_c_flags "${CMAKE_C_FLAGS}")
+set(_saved_cxx_flags "${CMAKE_CXX_FLAGS}")
+if(MSVC)
+  string(APPEND CMAKE_C_FLAGS " /w")
+  string(APPEND CMAKE_CXX_FLAGS " /w")
+else()
+  string(APPEND CMAKE_C_FLAGS " -w")
+  string(APPEND CMAKE_CXX_FLAGS " -w")
+endif()
+add_subdirectory(libgit2 EXCLUDE_FROM_ALL)
+if(ANDROID)
+  # NDK network headers require C99 inline; libgit2 1.7 defaults to C90.
+  set_target_properties(libgit2 util PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+endif()
+set(CMAKE_C_FLAGS "${_saved_c_flags}")
+set(CMAKE_CXX_FLAGS "${_saved_cxx_flags}")
+# libgit2 v1.7 names its public static-library target "libgit2package"; expose
+# its public include directory as an INTERFACE usage requirement so downstream
+# consumers (vxcore + the spike test) only need to link against the target.
+target_include_directories(libgit2package INTERFACE
+  ${CMAKE_CURRENT_SOURCE_DIR}/libgit2/include
+)
+# Suppress warnings for third-party code so vxcore's strict warning levels
+# (/W4 on MSVC, -Wall -Wextra -Wpedantic on GCC/Clang) don't drown the build.
+if(MSVC)
+  target_compile_options(libgit2package PRIVATE /W0)
+else()
+  target_compile_options(libgit2package PRIVATE -w)
+endif()
+
+# Function scope keeps sodium's options from changing other dependencies.
+function(vxcore_add_sodium)
+  include(FetchContent)
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+  set(BUILD_SHARED_LIBS OFF)
+  set(SODIUM_DISABLE_TESTS ON)
+  set(SODIUM_MINIMAL ON)
+  FetchContent_Declare(vxcore_sodium
+    GIT_REPOSITORY https://github.com/robinlinden/libsodium-cmake.git
+    GIT_TAG 9b2848dfc1b917a9410f0de9d81059b26cbfaa8d
+    # This adapter pins official libsodium at 93a7d0d41fe2e32409b5d00386946f491750b7de.
+    GIT_SUBMODULES_RECURSE TRUE
+  )
+  FetchContent_MakeAvailable(vxcore_sodium)
+  set_target_properties(sodium PROPERTIES
+    MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}"
+  )
+endfunction()
+
+vxcore_add_sodium()
+
+
+# Keep WebDAV dependency options local, just like the sodium adapter above.
+function(vxcore_add_webdav_dependencies)
+  include(FetchContent)
+  set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+  # Preserve normal variables when dependencies declare cache STRING options.
+  set(CMAKE_POLICY_DEFAULT_CMP0126 NEW)
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+  endif()
+  set(BUILD_SHARED_LIBS OFF)
+  set(BUILD_TESTING OFF)
+  set(BUILD_EXAMPLES OFF)
+
+  add_library(vxcore_webdav_curl INTERFACE)
+  if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    if(IS_DIRECTORY "${CMAKE_OSX_SYSROOT}")
+      set(_dav_sdk "${CMAKE_OSX_SYSROOT}")
+    else()
+      set(_dav_sdk_name "${CMAKE_OSX_SYSROOT}")
+      if(NOT _dav_sdk_name)
+        set(_dav_sdk_name macosx)
+      endif()
+      execute_process(COMMAND xcrun --sdk "${_dav_sdk_name}" --show-sdk-path
+        OUTPUT_VARIABLE _dav_sdk OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _dav_sdk_result)
+      if(NOT _dav_sdk_result EQUAL 0)
+        message(FATAL_ERROR "WebDAV requires the active Apple SDK and its system libcurl headers")
+      endif()
+    endif()
+    find_path(_dav_curl_include curl/curl.h PATHS "${_dav_sdk}/usr/include" NO_DEFAULT_PATH REQUIRED)
+    find_library(_dav_curl_library NAMES curl PATHS "${_dav_sdk}/usr/lib" NO_DEFAULT_PATH REQUIRED)
+    file(STRINGS "${_dav_curl_include}/curl/curlver.h" _dav_version_line
+      REGEX "^#define LIBCURL_VERSION_NUM ")
+    string(REGEX MATCH "0x[0-9a-fA-F]+" _dav_version "${_dav_version_line}")
+    if(NOT _dav_version OR _dav_version LESS 0x074000)
+      message(FATAL_ERROR "WebDAV requires Apple SDK libcurl 7.64 or newer")
+    endif()
+    target_include_directories(vxcore_webdav_curl INTERFACE "${_dav_curl_include}")
+    target_link_libraries(vxcore_webdav_curl INTERFACE "${_dav_curl_library}")
+  else()
+    set(BUILD_STATIC_LIBS ON)
+    set(BUILD_CURL_EXE OFF)
+    set(BUILD_LIBCURL_DOCS OFF)
+    set(BUILD_MISC_DOCS OFF)
+    set(ENABLE_CURL_MANUAL OFF)
+    set(CURL_DISABLE_INSTALL ON)
+    set(CURL_ENABLE_EXPORT_TARGET OFF)
+    set(CURL_BUILD_EVERYTHING OFF)
+    set(ENABLE_DEBUG OFF)
+    set(ENABLE_ARES OFF)
+    set(ENABLE_THREADED_RESOLVER ON)
+    set(HTTP_ONLY ON)
+    set(CURL_ZLIB OFF)
+    set(CURL_BROTLI OFF)
+    set(CURL_ZSTD OFF)
+    set(USE_NGHTTP2 OFF)
+    set(USE_NGTCP2 OFF)
+    set(USE_QUICHE OFF)
+    set(CURL_USE_LIBPSL OFF)
+    set(CURL_USE_LIBSSH2 OFF)
+    set(CURL_USE_LIBSSH OFF)
+    set(CURL_USE_GSSAPI OFF)
+    set(CURL_USE_GSASL OFF)
+    set(CURL_DISABLE_BASIC_AUTH OFF)
+    set(CURL_DISABLE_DIGEST_AUTH OFF)
+    set(CURL_DISABLE_KERBEROS_AUTH ON)
+    set(CURL_DISABLE_NEGOTIATE_AUTH ON)
+    set(CURL_DISABLE_BEARER_AUTH ON)
+    set(CURL_DISABLE_AWS ON)
+    set(CURL_DISABLE_COOKIES ON)
+    set(CURL_DISABLE_NETRC ON)
+    set(CURL_DISABLE_DOH ON)
+    set(CURL_ENABLE_NTLM OFF)
+    set(CURL_ENABLE_SMB OFF)
+    set(CURL_STATIC_CRT OFF)
+    if(WIN32)
+      set(CURL_USE_SCHANNEL ON)
+      set(CURL_USE_OPENSSL OFF)
+      set(CURL_TARGET_WINDOWS_VERSION "0x0601")
+    else()
+      set(CURL_USE_OPENSSL ON)
+    endif()
+    # CMake 3.20 predates CMP0126; restore temporary cache overrides afterward.
+    if(CMAKE_VERSION VERSION_LESS 3.21)
+      set(_dav_string_options CURL_ZLIB CURL_BROTLI CURL_ZSTD)
+      if(WIN32)
+        list(APPEND _dav_string_options CURL_TARGET_WINDOWS_VERSION)
+      endif()
+      foreach(_option IN LISTS _dav_string_options)
+        get_property(_dav_had_${_option} CACHE ${_option} PROPERTY TYPE SET)
+        if(_dav_had_${_option})
+          get_property(_dav_value_${_option} CACHE ${_option} PROPERTY VALUE)
+          get_property(_dav_type_${_option} CACHE ${_option} PROPERTY TYPE)
+          get_property(_dav_help_${_option} CACHE ${_option} PROPERTY HELPSTRING)
+        endif()
+        set(${_option} "${${_option}}" CACHE STRING "WebDAV dependency option" FORCE)
+      endforeach()
+    endif()
+    FetchContent_Declare(vxcore_curl
+      URL https://github.com/curl/curl/releases/download/curl-8_22_0/curl-8.22.0.tar.gz
+      URL_HASH SHA256=d54dd598bf05927a726deb38df31c6a255ba83ff1de57c5d1464dac3ed8f44a1
+    )
+    FetchContent_MakeAvailable(vxcore_curl)
+    if(CMAKE_VERSION VERSION_LESS 3.21)
+      foreach(_option IN LISTS _dav_string_options)
+        if(_dav_had_${_option})
+          set(${_option} "${_dav_value_${_option}}" CACHE "${_dav_type_${_option}}"
+            "${_dav_help_${_option}}" FORCE)
+        else()
+          unset(${_option} CACHE)
+        endif()
+      endforeach()
+    endif()
+    set_target_properties(libcurl_static PROPERTIES
+      MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+    target_link_libraries(vxcore_webdav_curl INTERFACE CURL::libcurl_static)
+    if(CURL_USE_OPENSSL)
+      # Only the bundled OpenSSL backend exposes the replacing certificate verifier.
+      # System Apple curl and Windows Schannel keep their existing platform defaults.
+      find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
+      target_compile_definitions(vxcore_webdav_curl INTERFACE VXCORE_SYNC_TLS_OPENSSL=1)
+      target_link_libraries(vxcore_webdav_curl INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+    endif()
+    set_property(TARGET vxcore_webdav_curl PROPERTY VXCORE_LICENSE_FILE "${vxcore_curl_SOURCE_DIR}/COPYING")
+  endif()
+
+  set(PUGIXML_BUILD_TESTS OFF)
+  set(PUGIXML_BUILD_SHARED_AND_STATIC_LIBS OFF)
+  set(PUGIXML_INSTALL OFF)
+  FetchContent_Declare(vxcore_pugixml
+    URL https://github.com/zeux/pugixml/releases/download/v1.16/pugixml-1.16.tar.gz
+    URL_HASH SHA256=4cee1ca4aad395170f4c7a07824f3bdd41f28316c6e1e1090a1425b278ec0b4b
+  )
+  FetchContent_MakeAvailable(vxcore_pugixml)
+  set_property(TARGET pugixml PROPERTY VXCORE_LICENSE_FILE "${vxcore_pugixml_SOURCE_DIR}/LICENSE.md")
+endfunction()
+
+vxcore_add_webdav_dependencies()

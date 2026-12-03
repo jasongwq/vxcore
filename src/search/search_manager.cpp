@@ -1,0 +1,521 @@
+#include "search_manager.h"
+
+#include <algorithm>
+
+#include "core/filetype_config.h"
+#include "core/folder_manager.h"
+#include "core/notebook.h"
+#include "utils/logger.h"
+#include "utils/string_utils.h"
+#include "vxcore/notebook_json_keys.h"
+
+namespace vxcore {
+
+SearchManager::SearchManager(Notebook *notebook, const FileTypesConfig *file_types,
+                             std::vector<std::string> search_encodings)
+    : notebook_(notebook), search_backend_(std::move(search_encodings)), file_types_(file_types) {}
+
+SearchManager::~SearchManager() = default;
+
+void SearchManager::SetWorkQueue(WorkQueue *queue) { search_backend_.SetWorkQueue(queue); }
+
+void SearchManager::SetCancelFlag(const volatile int *flag) {
+  cancel_flag_ = flag;
+  search_backend_.SetCancelFlag(flag);
+}
+
+VxCoreError SearchManager::SearchFiles(const std::string &query_json,
+                                       const std::string &input_files_json,
+                                       FileSearchResult &out_result) {
+  try {
+    auto query = SearchFilesQuery::FromJson(notebook_, nlohmann::json::parse(query_json));
+    VXCORE_LOG_DEBUG(
+        "SearchManager::SearchFiles: includeFiles=%d includeFolders=%d matchTarget=%d "
+        "maxResults=%d",
+        query.include_files, query.include_folders, static_cast<int>(query.match_target),
+        query.max_results);
+
+    auto filtered_files = FetchFilesToSearch(query.scope, input_files_json, query.include_folders);
+    VXCORE_LOG_DEBUG("SearchManager::SearchFiles: filtered_files count=%zu", filtered_files.size());
+
+    auto matched_files =
+        GetMatchedFilesByPattern(std::move(filtered_files), query.pattern, query.include_files,
+                                 query.include_folders, query.match_target, query.max_results);
+    VXCORE_LOG_DEBUG("SearchManager::SearchFiles: matched_files count=%zu", matched_files.size());
+
+    out_result.truncated = static_cast<int>(matched_files.size()) >= query.max_results;
+    out_result.files = std::move(matched_files);
+    return VXCORE_OK;
+  } catch (const nlohmann::json::exception &) {
+    VXCORE_LOG_ERROR("SearchFiles JSON error");
+    return VXCORE_ERR_JSON_PARSE;
+  } catch (const std::exception &) {
+    VXCORE_LOG_ERROR("SearchFiles error");
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
+void SearchManager::CalculateAbsolutePaths(std::vector<SearchFileInfo> &files) const {
+  for (auto &file : files) {
+    file.absolute_path = notebook_->GetAbsolutePath(file.path);
+  }
+}
+
+VxCoreError SearchManager::SearchContent(const std::string &query_json,
+                                         const std::string &input_files_json,
+                                         ManagedContentSearchResult &out_result) {
+  try {
+    auto query = SearchContentQuery::FromJson(notebook_, nlohmann::json::parse(query_json));
+    size_t encrypted_skipped = 0;
+    auto filtered_files =
+        FetchFilesToSearch(query.scope, input_files_json, false, &encrypted_skipped);
+    FilterDefaultContentFileTypes(filtered_files, query.scope);
+    CalculateAbsolutePaths(filtered_files);
+
+    ManagedContentSearchResult result;
+    result.encrypted_skipped_count = encrypted_skipped;
+    // Keep cancellation checks at the public boundary as well as inside the scan,
+    // including empty searches and cancellation after the final chunk completes.
+    auto is_cancelled = [this]() { return cancel_flag_ && *cancel_flag_ != 0; };
+    if (is_cancelled()) {
+      return VXCORE_ERR_CANCELLED;
+    }
+
+    ContentSearchResult search_result;
+    VxCoreError search_err =
+        search_backend_.Search(filtered_files, query.pattern, query.options, query.exclude_patterns,
+                               query.max_results, search_result);
+    if (search_err == VXCORE_OK && is_cancelled()) {
+      return VXCORE_ERR_CANCELLED;
+    }
+    if (search_err == VXCORE_OK) {
+      result.content = std::move(search_result);
+    } else if (search_err == VXCORE_ERR_CANCELLED) {
+      return VXCORE_ERR_CANCELLED;
+    } else {
+      VXCORE_LOG_WARN("Content search failed with error: %d", search_err);
+    }
+
+    out_result = std::move(result);
+    return VXCORE_OK;
+  } catch (const nlohmann::json::exception &) {
+    VXCORE_LOG_ERROR("SearchContent JSON error");
+    return VXCORE_ERR_JSON_PARSE;
+  } catch (const std::exception &) {
+    VXCORE_LOG_ERROR("SearchContent error");
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
+VxCoreError SearchManager::SearchContentStreaming(const std::string &query_json,
+                                                  const std::string &input_files_json,
+                                                  int batch_size,
+                                                  const SearchContentBatchFn &on_batch) {
+  try {
+    auto query = SearchContentQuery::FromJson(notebook_, nlohmann::json::parse(query_json));
+    size_t encrypted_skipped = 0;
+    auto filtered_files =
+        FetchFilesToSearch(query.scope, input_files_json, false, &encrypted_skipped);
+    FilterDefaultContentFileTypes(filtered_files, query.scope);
+    CalculateAbsolutePaths(filtered_files);
+
+    // Guard dispatch, callback delivery and completion in addition to the scan's
+    // cancellation checks, so no late batch or success is published after cancel.
+    auto is_cancelled = [this]() { return cancel_flag_ && *cancel_flag_ != 0; };
+    if (is_cancelled()) {
+      return VXCORE_ERR_CANCELLED;
+    }
+
+    // Forward native chunk storage without copying occurrence strings. The sink owns
+    // representation-specific projection and must finish borrowing before returning.
+    SearchBatchEmitFn emit = [&](int batch_index, int total_batches,
+                                 std::vector<ContentSearchMatchedFile> &batch_files) {
+      if (is_cancelled()) {
+        return;
+      }
+      on_batch(batch_index, total_batches, batch_files, batch_index == 0 ? encrypted_skipped : 0);
+    };
+
+    // No scan chunk exists when every candidate was excluded. Still deliver
+    // the exclusion fact; an all-plaintext empty search retains its old shape.
+    if (filtered_files.empty() && encrypted_skipped != 0) {
+      std::vector<ContentSearchMatchedFile> empty_batch;
+      emit(0, 1, empty_batch);
+      return is_cancelled() ? VXCORE_ERR_CANCELLED : VXCORE_OK;
+    }
+
+    VxCoreError err = search_backend_.SearchStreaming(filtered_files, query.pattern, query.options,
+                                                      query.exclude_patterns, batch_size, emit);
+    if (err == VXCORE_OK && is_cancelled()) {
+      return VXCORE_ERR_CANCELLED;
+    }
+    return err;
+  } catch (const nlohmann::json::exception &) {
+    VXCORE_LOG_ERROR("SearchContentStreaming JSON error");
+    return VXCORE_ERR_JSON_PARSE;
+  } catch (const std::exception &) {
+    VXCORE_LOG_ERROR("SearchContentStreaming error");
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
+VxCoreError SearchManager::SearchByTags(const std::string &query_json,
+                                        const std::string &input_files_json,
+                                        FileSearchResult &out_result) {
+  try {
+    auto query = SearchByTagsQuery::FromJson(notebook_, nlohmann::json::parse(query_json));
+    auto filtered_files = FetchFilesToSearch(query.scope, input_files_json, false);
+
+    auto matched_files = GetMatchedFilesByTags(std::move(filtered_files), query.tags,
+                                               query.tag_operator, query.max_results);
+
+    out_result.truncated = static_cast<int>(matched_files.size()) >= query.max_results;
+    out_result.files = std::move(matched_files);
+    return VXCORE_OK;
+  } catch (const nlohmann::json::exception &) {
+    VXCORE_LOG_ERROR("SearchByTags JSON error");
+    return VXCORE_ERR_JSON_PARSE;
+  } catch (const std::exception &) {
+    VXCORE_LOG_ERROR("SearchByTags error");
+    return VXCORE_ERR_UNKNOWN;
+  }
+}
+
+std::vector<SearchFileInfo> SearchManager::GetMatchedFilesByPattern(
+    std::vector<SearchFileInfo> filtered_files, const std::string &pattern, bool include_files,
+    bool include_folders, SearchFileMatchTarget match_target, int max_results) {
+  if (pattern.empty()) {
+    std::vector<SearchFileInfo> matched_files;
+    for (auto &file : filtered_files) {
+      if ((file.is_folder && !include_folders) || (!file.is_folder && !include_files)) {
+        continue;
+      }
+      matched_files.push_back(std::move(file));
+      if (static_cast<int>(matched_files.size()) >= max_results) {
+        break;
+      }
+    }
+    return matched_files;
+  }
+
+  std::vector<SearchFileInfo> name_matches;
+  std::vector<SearchFileInfo> path_matches;
+
+  auto lower_pattern = ToLowerString(pattern);
+
+  for (auto &file : filtered_files) {
+    if ((file.is_folder && !include_folders) || (!file.is_folder && !include_files)) {
+      continue;
+    }
+
+    const bool match_name = match_target != SearchFileMatchTarget::kPath;
+    const bool match_path = match_target != SearchFileMatchTarget::kName;
+    bool name_match = match_name && MatchesPattern(ToLowerString(file.name), lower_pattern);
+    bool path_match =
+        match_path && !name_match && MatchesPattern(ToLowerString(file.path), lower_pattern);
+
+    if (name_match) {
+      name_matches.push_back(std::move(file));
+    } else if (path_match) {
+      path_matches.push_back(std::move(file));
+    }
+
+    if (static_cast<int>(name_matches.size() + path_matches.size()) >= max_results) {
+      break;
+    }
+  }
+
+  std::vector<SearchFileInfo> matched_files;
+  matched_files.reserve(
+      std::min(static_cast<size_t>(max_results), name_matches.size() + path_matches.size()));
+  for (auto &file : name_matches) {
+    if (static_cast<int>(matched_files.size()) >= max_results) {
+      break;
+    }
+    matched_files.push_back(std::move(file));
+  }
+  for (auto &file : path_matches) {
+    if (static_cast<int>(matched_files.size()) >= max_results) {
+      break;
+    }
+    matched_files.push_back(std::move(file));
+  }
+
+  return matched_files;
+}
+
+std::vector<SearchFileInfo> SearchManager::GetMatchedFilesByTags(
+    std::vector<SearchFileInfo> filtered_files, const std::vector<std::string> &tags,
+    const std::string &tag_operator, int max_results) {
+  std::vector<SearchFileInfo> matched_files;
+  for (auto &file : filtered_files) {
+    if (file.is_folder) {
+      continue;
+    }
+
+    if (MatchesTags(file.tags, tags, tag_operator)) {
+      matched_files.push_back(std::move(file));
+      if (static_cast<int>(matched_files.size()) >= max_results) {
+        break;
+      }
+    }
+  }
+  return matched_files;
+}
+
+std::vector<SearchFileInfo> SearchManager::GetAllFiles(const SearchScope &scope,
+                                                       const SearchInputFiles *input_files,
+                                                       bool include_folders,
+                                                       size_t *encrypted_skipped) {
+  std::vector<SearchFileInfo> result;
+  std::vector<std::string> lower_path_patterns;
+  lower_path_patterns.reserve(scope.path_patterns.size());
+  for (const auto &pattern : scope.path_patterns) {
+    lower_path_patterns.push_back(ToLowerString(pattern));
+  }
+
+  std::vector<std::string> lower_exclude_path_patterns;
+  lower_exclude_path_patterns.reserve(scope.exclude_path_patterns.size());
+  for (const auto &pattern : scope.exclude_path_patterns) {
+    lower_exclude_path_patterns.push_back(ToLowerString(pattern));
+  }
+
+  if (input_files && (!input_files->files.empty() || !input_files->folders.empty())) {
+    VXCORE_LOG_DEBUG("SearchManager::GetAllFiles: input_files provided - files=%zu folders=%zu",
+                     input_files->files.size(), input_files->folders.size());
+    for (const auto &file_path : input_files->files) {
+      const FileRecord *record = nullptr;
+      VxCoreError err = notebook_->GetFolderManager()->GetFileInfo(file_path, &record);
+      if (err == VXCORE_OK) {
+        assert(record);
+        if (encrypted_skipped &&
+            SkipEncryptedCandidate(file_path, *record, scope, *encrypted_skipped)) {
+          continue;
+        }
+        result.push_back(SearchFileInfo::FromFileRecord(file_path, *record));
+      } else {
+        VXCORE_LOG_WARN("SearchManager::GetAllFiles: GetFileInfo failed with error=%d", err);
+      }
+    }
+
+    for (const auto &folder_path : input_files->folders) {
+      CollectFilesInFolder(folder_path, scope, lower_path_patterns, lower_exclude_path_patterns,
+                           include_folders, result, encrypted_skipped);
+    }
+  } else {
+    const std::string start_path = scope.folder_path.empty() ? "." : scope.folder_path;
+    VXCORE_LOG_DEBUG("SearchManager::GetAllFiles: scanning configured scope");
+    CollectFilesInFolder(start_path, scope, lower_path_patterns, lower_exclude_path_patterns,
+                         include_folders, result, encrypted_skipped);
+  }
+
+  VXCORE_LOG_DEBUG("SearchManager::GetAllFiles: total files collected=%zu", result.size());
+  return result;
+}
+
+std::vector<SearchFileInfo> SearchManager::FilterFilesByTagsAndDate(
+    std::vector<SearchFileInfo> files, const SearchScope &scope) {
+  std::vector<SearchFileInfo> result;
+  const bool filter_by_created = scope.date_filter_field == "created";
+  const bool filter_by_modified = scope.date_filter_field == "modified";
+  for (auto &file : files) {
+    bool matches = true;
+
+    if (!scope.tags.empty() && !file.is_folder) {
+      if (!MatchesTags(file.tags, scope.tags, scope.tag_operator)) {
+        matches = false;
+      }
+    }
+
+    if (matches && !scope.exclude_tags.empty() && !file.is_folder) {
+      for (const auto &exclude_tag : scope.exclude_tags) {
+        if (std::find(file.tags.begin(), file.tags.end(), exclude_tag) != file.tags.end()) {
+          matches = false;
+          break;
+        }
+      }
+    }
+
+    if (matches && !scope.date_filter_field.empty()) {
+      int64_t timestamp = 0;
+      if (filter_by_created) {
+        timestamp = file.created_utc;
+      } else if (filter_by_modified) {
+        timestamp = file.modified_utc;
+      }
+      if (!MatchesDateFilter(timestamp, scope)) {
+        matches = false;
+      }
+    }
+
+    if (matches) {
+      result.push_back(std::move(file));
+    }
+  }
+  return result;
+}
+
+void SearchManager::CollectFilesInFolder(
+    const std::string &folder_path, const SearchScope &scope,
+    const std::vector<std::string> &lower_path_patterns,
+    const std::vector<std::string> &lower_exclude_path_patterns, bool include_folders,
+    std::vector<SearchFileInfo> &out_files, size_t *encrypted_skipped) {
+  const auto lower_folder_path = ToLowerString(folder_path);
+  if (MatchesPatterns(lower_folder_path, lower_exclude_path_patterns)) {
+    return;
+  }
+
+  FolderManager::FolderContents contents;
+  if (notebook_->GetFolderManager()->ListFolderContents(folder_path, include_folders, contents) !=
+      VXCORE_OK) {
+    return;
+  }
+
+  for (const auto &file : contents.files) {
+    const auto file_path = ConcatenatePaths(folder_path, file.name);
+    const auto lower_file_path = ToLowerString(file_path);
+    if (MatchesPatterns(lower_file_path, lower_exclude_path_patterns)) {
+      continue;
+    }
+    if (!lower_path_patterns.empty() && !MatchesPatterns(lower_file_path, lower_path_patterns)) {
+      continue;
+    }
+    if (encrypted_skipped && SkipEncryptedCandidate(file_path, file, scope, *encrypted_skipped)) {
+      continue;
+    }
+    out_files.push_back(SearchFileInfo::FromFileRecord(file_path, file));
+  }
+
+  for (const auto &folder : contents.folders) {
+    std::string subfolder_path = ConcatenatePaths(folder_path, folder.name);
+    const auto lower_subfolder_path = ToLowerString(subfolder_path);
+
+    if (MatchesPatterns(lower_subfolder_path, lower_exclude_path_patterns)) {
+      continue;
+    }
+
+    if (include_folders) {
+      out_files.push_back(SearchFileInfo::FromFolderRecord(subfolder_path, folder));
+    }
+
+    if (scope.recursive) {
+      CollectFilesInFolder(subfolder_path, scope, lower_path_patterns, lower_exclude_path_patterns,
+                           include_folders, out_files, encrypted_skipped);
+    }
+  }
+}
+
+bool SearchManager::SkipEncryptedCandidate(const std::string &path, const FileRecord &record,
+                                           const SearchScope &scope,
+                                           size_t &encrypted_skipped) const {
+  const size_t size = path.size();
+  const bool suffix = size >= 4 && path[size - 4] == '.' &&
+                      (path[size - 3] == 'v' || path[size - 3] == 'V') &&
+                      (path[size - 2] == 'n' || path[size - 2] == 'N') &&
+                      (path[size - 1] == 'e' || path[size - 1] == 'E');
+  const auto marker = record.metadata.find(kJsonKeyEncrypted);
+  if (!suffix &&
+      (marker == record.metadata.end() || (marker->is_boolean() && !marker->get<bool>()))) {
+    return false;
+  }
+
+  // Count only candidates in the requested tag/date scope. The ordinary
+  // traversal and filters remain unchanged, and no protected body is opened.
+  if (!MatchesTags(record.tags, scope.tags, scope.tag_operator)) {
+    return true;
+  }
+  for (const auto &tag : scope.exclude_tags) {
+    if (std::find(record.tags.begin(), record.tags.end(), tag) != record.tags.end()) {
+      return true;
+    }
+  }
+  if (!scope.date_filter_field.empty()) {
+    const int64_t timestamp = scope.date_filter_field == "created"    ? record.created_utc
+                              : scope.date_filter_field == "modified" ? record.modified_utc
+                                                                      : 0;
+    if (!MatchesDateFilter(timestamp, scope)) {
+      return true;
+    }
+  }
+  ++encrypted_skipped;
+  return true;
+}
+
+bool SearchManager::MatchesTags(const std::vector<std::string> &file_tags,
+                                const std::vector<std::string> &search_tags,
+                                const std::string &tag_operator) const {
+  if (search_tags.empty()) {
+    return true;
+  }
+
+  if (tag_operator == "AND") {
+    for (const auto &search_tag : search_tags) {
+      if (std::find(file_tags.begin(), file_tags.end(), search_tag) == file_tags.end()) {
+        return false;
+      }
+    }
+    return true;
+  } else {
+    for (const auto &search_tag : search_tags) {
+      if (std::find(file_tags.begin(), file_tags.end(), search_tag) != file_tags.end()) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+bool SearchManager::MatchesDateFilter(int64_t timestamp, const SearchScope &scope) const {
+  if (scope.date_filter_from > 0 && timestamp < scope.date_filter_from) {
+    return false;
+  }
+  if (scope.date_filter_to > 0 && timestamp > scope.date_filter_to) {
+    return false;
+  }
+  return true;
+}
+
+void SearchManager::FilterDefaultContentFileTypes(std::vector<SearchFileInfo> &files,
+                                                  const SearchScope &scope) const {
+  // An explicit pattern is an intentional override, including * or *.* for all types.
+  if (!scope.path_patterns.empty() || !file_types_) {
+    return;
+  }
+
+  files.erase(std::remove_if(files.begin(), files.end(),
+                             [this](const SearchFileInfo &file) {
+                               const size_t separator = file.path.find_last_of("/\\");
+                               const std::string name = file.path.substr(
+                                   separator == std::string::npos ? 0 : separator + 1);
+                               const size_t dot = name.find_last_of('.');
+                               const std::string lookup =
+                                   dot == std::string::npos ? name : name.substr(dot + 1);
+                               const FileTypeEntry *type = file_types_->GetBySuffix(lookup);
+                               return !type || !type->is_searchable;
+                             }),
+              files.end());
+}
+
+std::vector<SearchFileInfo> SearchManager::FetchFilesToSearch(const SearchScope &scope,
+                                                              const std::string &input_files_json,
+                                                              bool include_folders,
+                                                              size_t *encrypted_skipped) {
+  SearchInputFiles input_files;
+  if (!input_files_json.empty()) {
+    auto input_json = nlohmann::json::parse(input_files_json);
+    input_files = SearchInputFiles::FromJson(notebook_, input_json);
+    VXCORE_LOG_DEBUG(
+        "SearchManager::FetchFilesToSearch: parsed input_files - files=%zu folders=%zu",
+        input_files.files.size(), input_files.folders.size());
+  } else {
+    VXCORE_LOG_DEBUG("SearchManager::FetchFilesToSearch: no input_files_json provided");
+  }
+  auto all_files = GetAllFiles(scope, &input_files, include_folders, encrypted_skipped);
+  VXCORE_LOG_DEBUG("SearchManager::FetchFilesToSearch: all_files=%zu before tag/date filter",
+                   all_files.size());
+  auto result = FilterFilesByTagsAndDate(std::move(all_files), scope);
+  VXCORE_LOG_DEBUG("SearchManager::FetchFilesToSearch: after filter=%zu", result.size());
+  return result;
+}
+
+}  // namespace vxcore
